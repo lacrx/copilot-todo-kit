@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""A task list for a coding agent, kept in a JSON file the status line can read.
+
+One list per project: the git root of the current directory, or the directory itself
+outside git. Set TODO_FILE to use a specific file instead.
+
+Status: pending -> in_progress -> completed, plus deleted as a tombstone.
+
+Usage:
+    todo add "Write tests" ["Fix CI" ...] [--form "writing tests"] [--after 2]
+    todo start 3 [--form "writing tests"]     # mark in_progress; others go back to pending
+    todo done 3                               # mark completed
+    todo pending 3                            # back to pending
+    todo block 4 --on 2 [--on 3]              # 4 waits on 2 and 3
+    todo unblock 4 --on 2
+    todo rm 3                                 # tombstone
+    todo list [--all] [--json]
+    todo clear                                # empty the list, reset ids
+    todo path                                 # print the file in use
+    todo line                                 # one-line summary, for the status line
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+STATE_DIR = Path(os.environ.get("TODO_DIR", Path.home() / ".copilot" / "todos")).expanduser()
+STATUSES = ("pending", "in_progress", "completed", "deleted")
+MARK = {"pending": "[ ]", "in_progress": "[>]", "completed": "[x]", "deleted": "[-]"}
+
+
+def project_root(cwd: Path) -> Path:
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=2,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            return Path(out.stdout.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return cwd
+
+
+def state_file(cwd: Path | None = None) -> Path:
+    """The list for this project. The status line calls this with the session's cwd."""
+    if os.environ.get("TODO_FILE"):
+        return Path(os.environ["TODO_FILE"]).expanduser()
+    root = project_root((cwd or Path.cwd()).resolve())
+    key = hashlib.sha1(str(root).encode()).hexdigest()[:12]
+    return STATE_DIR / f"{root.name or 'root'}-{key}.json"
+
+
+def load(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text())
+        if isinstance(data, dict) and isinstance(data.get("tasks"), list):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"next_id": 1, "tasks": []}
+
+
+def save(path: Path, data: dict) -> None:
+    # Write then rename, so the status line never reads a half-written file.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".todo-")
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def find(data: dict, ident: int) -> dict:
+    for task in data["tasks"]:
+        if task["id"] == ident:
+            return task
+    sys.exit(f"todo: no task {ident}")
+
+
+def reaches(data: dict, start: int, target: int) -> bool:
+    """True if `start` already depends, directly or not, on `target`."""
+    seen, stack = set(), [start]
+    while stack:
+        n = stack.pop()
+        if n == target:
+            return True
+        if n in seen:
+            continue
+        seen.add(n)
+        stack.extend(find(data, n).get("blocked_by", []))
+    return False
+
+
+def summary(data: dict) -> str:
+    live = [t for t in data["tasks"] if t["status"] != "deleted"]
+    if not live:
+        return ""
+    done = sum(t["status"] == "completed" for t in live)
+    current = next((t for t in live if t["status"] == "in_progress"), None)
+    text = f"todo {done}/{len(live)}"
+    if current:
+        text += f" > {current.get('active_form') or current['subject']}"
+    elif done == len(live):
+        text += " all done"
+    return text
+
+
+def render(data: dict, show_all: bool) -> str:
+    rows = []
+    for t in data["tasks"]:
+        if t["status"] == "deleted" and not show_all:
+            continue
+        line = f"{MARK[t['status']]} {t['id']}. {t['subject']}"
+        if t.get("blocked_by"):
+            line += f"  (after {', '.join(map(str, t['blocked_by']))})"
+        rows.append(line)
+    return "\n".join(rows) or "No tasks."
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="todo", description="Agent task list.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("add")
+    p.add_argument("subjects", nargs="+")
+    p.add_argument("--form", help="present-continuous label shown while in progress")
+    p.add_argument("--after", type=int, action="append", default=[], help="blocked by this id")
+    for name in ("start", "done", "pending", "rm"):
+        p = sub.add_parser(name)
+        p.add_argument("id", type=int)
+        if name == "start":
+            p.add_argument("--form")
+    for name in ("block", "unblock"):
+        p = sub.add_parser(name)
+        p.add_argument("id", type=int)
+        p.add_argument("--on", type=int, action="append", required=True)
+    p = sub.add_parser("list")
+    p.add_argument("--all", action="store_true", help="include deleted tasks")
+    p.add_argument("--json", action="store_true")
+    for name in ("clear", "path", "line"):
+        sub.add_parser(name)
+    args = ap.parse_args()
+
+    path = state_file()
+    if args.cmd == "path":
+        print(path)
+        return 0
+    data = load(path)
+
+    if args.cmd == "add":
+        for dep in args.after:
+            find(data, dep)
+        for subject in args.subjects:
+            task = {"id": data["next_id"], "subject": subject, "status": "pending",
+                    "blocked_by": list(args.after)}
+            if args.form and len(args.subjects) == 1:
+                task["active_form"] = args.form
+            data["tasks"].append(task)
+            data["next_id"] += 1
+    elif args.cmd == "start":
+        task = find(data, args.id)
+        open_deps = [d for d in task.get("blocked_by", []) if find(data, d)["status"] != "completed"]
+        if open_deps:
+            sys.exit(f"todo: task {args.id} waits on {', '.join(map(str, open_deps))}")
+        # Exactly one task in progress at a time.
+        for other in data["tasks"]:
+            if other["status"] == "in_progress":
+                other["status"] = "pending"
+        task["status"] = "in_progress"
+        if args.form:
+            task["active_form"] = args.form
+    elif args.cmd in ("done", "pending"):
+        find(data, args.id)["status"] = "completed" if args.cmd == "done" else "pending"
+    elif args.cmd == "rm":
+        find(data, args.id)["status"] = "deleted"
+    elif args.cmd == "block":
+        task = find(data, args.id)
+        for dep in args.on:
+            find(data, dep)
+            if dep == args.id or reaches(data, dep, args.id):
+                sys.exit(f"todo: {args.id} -> {dep} would make a cycle")
+            if dep not in task["blocked_by"]:
+                task["blocked_by"].append(dep)
+    elif args.cmd == "unblock":
+        task = find(data, args.id)
+        task["blocked_by"] = [d for d in task["blocked_by"] if d not in args.on]
+    elif args.cmd == "clear":
+        data = {"next_id": 1, "tasks": []}
+    elif args.cmd == "line":
+        print(summary(data))
+        return 0
+    elif args.cmd == "list":
+        print(json.dumps(data, indent=2) if args.json else render(data, args.all))
+        return 0
+
+    save(path, data)
+    print(render(data, False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
