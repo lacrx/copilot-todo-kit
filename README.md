@@ -90,7 +90,7 @@ This section is for the agent that finishes the kit. Work through each task, the
 3. **Check the payload.** Point `statusLine.command` at `tee /tmp/payload.json`. Confirm that `cwd` is present. If it is not, find the field that is, and update `todo-statusline`.
 4. **Check `allowed-tools`.** Confirm that `shell(todo:*)` in the skill front matter is the right syntax. Confirm that it lets `todo` run without a prompt. Change it if not.
 5. **Check skill pickup.** Run `/skills` and confirm that `todo` is listed. Give a multi-step task without naming the skill, and confirm that the agent uses it.
-6. **Consider the built-in todo tool.** Copilot CLI has its own SQL-based todo tool. If the agent keeps using it instead of `todo`, add a line to `~/.copilot/copilot-instructions.md`: "Use the `todo` command for task lists, not the built-in todo tool."
+6. **Consider the built-in todo tool.** Copilot CLI has its own SQL-based todo tool. The agent may use it instead of `todo`. If so, add this line to `~/.copilot/copilot-instructions.md`: "Use the `todo` command for task lists, not the built-in todo tool."
 7. **Optional: a Windows port.** The scripts are Python. `statusLine.command` on Windows needs a `.cmd` wrapper that calls `python`.
 
 Done when `python3 -m unittest discover -s tests` passes and the footer shows `todo 1/3 > ...` during a real session.
